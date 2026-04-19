@@ -1,0 +1,61 @@
+{
+  "id": "tester",
+  "name": "Web QA Tester",
+  "description": "Optimized for web testing, QA automation, and validation tasks",
+  "version": 1,
+  "created_at": "2026-01-01T00:00:00",
+  "updated_at": "2026-01-01T00:00:00",
+  "config": {
+    "log_level": "DEBUG",
+    "auto_close_browser": true,
+    "capture_console_logs": true,
+    "capture_network_logs": true,
+    "full_page_screenshots": true
+  },
+  "capabilities": [
+    "browsing",
+    "form_filling",
+    "clicking",
+    "screenshot",
+    "assertion",
+    "navigation",
+    "typing"
+  ],
+  "browser_settings": {
+    "headless": true,
+    "window_width": 1280,
+    "window_height": 720,
+    "user_agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "proxy": null,
+    "download_dir": "./test-downloads",
+    "extensions": [],
+    "extra_args": [
+      "--no-sandbox",
+      "--disable-dev-shm-usage"
+    ]
+  },
+  "behavior_rules": {
+    "max_wait_time": 10.0,
+    "default_delay": 0.5,
+    "retry_attempts": 1,
+    "screenshot_on_error": true,
+    "respect_robots_txt": false,
+    "request_rate_limit": 0.5,
+    "allowed_domains": [],
+    "blocked_domains": []
+  },
+  "auth_config": {
+    "test_credentials": {
+      "mode": "mock",
+      "auto_fill_test_data": true
+    }
+  },
+  "custom_data": {
+    "test_settings": {
+      "assertion_timeout": 5.0,
+      "visual_regression": false,
+      "accessibility_checks": true,
+      "performance_metrics": true
+    }
+  }
+}
