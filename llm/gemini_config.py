@@ -11,6 +11,15 @@ except ImportError:
     pass
 
 # Optional imports
+# Try browser-use's native ChatGoogle first (preferred)
+try:
+    from browser_use import ChatGoogle as BrowserUseChatGoogle
+    BROWSER_USE_CHATGOOGLE = True
+except ImportError:
+    BROWSER_USE_CHATGOOGLE = False
+    BrowserUseChatGoogle = None
+
+# Fallback to LangChain
 try:
     from langchain_google_genai import ChatGoogleGenerativeAI
     LANGCHAIN_AVAILABLE = True
@@ -59,9 +68,26 @@ class GeminiConfig:
         cls,
         model: Optional[str] = None,
         temperature: Optional[float] = None,
-        max_tokens: Optional[int] = None
+        max_tokens: Optional[int] = None,
+        use_browser_native: bool = True
     ):
-        """Create a Gemini LLM instance."""
+        """Create a Gemini LLM instance.
+        
+        Args:
+            use_browser_native: If True (default), uses browser-use's native ChatGoogle
+                               which is what browser-use Agent expects.
+        """
+        api_key = cls.get_api_key()
+        
+        # Prefer browser-use's native ChatGoogle for browser-use Agent compatibility
+        if use_browser_native and BROWSER_USE_CHATGOOGLE:
+            return BrowserUseChatGoogle(
+                model=model or cls.DEFAULT_MODEL,
+                temperature=temperature or cls.DEFAULT_TEMPERATURE,
+                api_key=api_key
+            )
+        
+        # Fallback to LangChain
         if not LANGCHAIN_AVAILABLE:
             raise ImportError(
                 "langchain-google-genai is not installed. "
@@ -72,7 +98,7 @@ class GeminiConfig:
             model=model or cls.DEFAULT_MODEL,
             temperature=temperature or cls.DEFAULT_TEMPERATURE,
             max_tokens=max_tokens or cls.DEFAULT_MAX_TOKENS,
-            google_api_key=cls.get_api_key(),
+            google_api_key=api_key,
             convert_system_message_to_human=True
         )
 
@@ -80,10 +106,15 @@ class GeminiConfig:
 def get_llm(
     model: Optional[str] = None,
     temperature: Optional[float] = None,
-    max_tokens: Optional[int] = None
-) -> ChatGoogleGenerativeAI:
-    """Get configured Gemini LLM for browser-use."""
-    return GeminiConfig.create_llm(model, temperature, max_tokens)
+    max_tokens: Optional[int] = None,
+    use_browser_native: bool = True
+):
+    """Get configured Gemini LLM for browser-use.
+    
+    By default returns browser-use's native ChatGoogle which is what
+    browser-use Agent expects. Set use_browser_native=False for LangChain.
+    """
+    return GeminiConfig.create_llm(model, temperature, max_tokens, use_browser_native)
 
 
 async def create_browser_agent(
@@ -99,14 +130,29 @@ async def create_browser_agent(
             "Install with: pip install browser-use>=0.1.40"
         )
     
-    from browser_use import Browser, BrowserConfig
+    from browser_use import Browser
     
-    browser_config = BrowserConfig(
-        headless=headless,
-        slow_mo=slow_mo
-    )
-    
-    browser = Browser(config=browser_config)
+    # Handle different browser-use API versions
+    # Try BrowserProfile first (newer API)
+    try:
+        from browser_use.browser.profile import BrowserProfile
+        profile = BrowserProfile(headless=headless, keep_alive=True)
+        browser = Browser(browser_profile=profile)
+    except ImportError:
+        # Fall back to BrowserConfig (older API)
+        try:
+            from browser_use import BrowserConfig
+            browser_config = BrowserConfig(
+                headless=headless,
+                slow_mo=slow_mo
+            )
+            browser = Browser(config=browser_config)
+        except ImportError:
+            # Try direct Browser creation
+            try:
+                browser = Browser(headless=headless, slow_mo=slow_mo)
+            except TypeError:
+                browser = Browser()
     
     agent = Agent(
         task=task,

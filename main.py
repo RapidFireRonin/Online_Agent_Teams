@@ -7,6 +7,7 @@ import sys
 import os
 from pathlib import Path
 from typing import Optional
+from datetime import datetime
 
 # Ensure dotenv loaded
 from dotenv import load_dotenv
@@ -54,7 +55,7 @@ class BrowseEngine:
         
         self.db = AgentDatabase(db_path)
         self.profile_manager = ProfileManager(profiles_dir)
-        self.agent_manager = AgentManager(default_headless=default_headless)
+        self.agent_manager = AgentManager(default_headless=default_headless, db=self.db)
         self.task_queue = TaskQueue(max_concurrent=max_concurrent_tasks)
         self.dashboard = MainDashboard(
             agent_manager=self.agent_manager,
@@ -64,6 +65,7 @@ class BrowseEngine:
             agent_manager=self.agent_manager
         )
         self._running = False
+        self.default_headless = default_headless  # Store for agent restore
     
     async def start(self):
         """Start all engine components."""
@@ -77,9 +79,76 @@ class BrowseEngine:
             logger.error(f"Gemini configuration error: {e}")
             raise
         
+        # Load persisted agents from database
+        await self._load_saved_agents()
+        
         await self.task_queue.start()
         self._running = True
         logger.info("Engine started successfully")
+    
+    async def _load_saved_agents(self):
+        """Load saved agents from database on startup."""
+        try:
+            saved_agents = self.db.list_agents()
+            logger.info(f"Found {len(saved_agents)} saved agents in database")
+            
+            for agent_data in saved_agents:
+                try:
+                    agent_id = agent_data['id']
+                    
+                    # Skip if agent already loaded
+                    if await self.agent_manager.get_agent(agent_id):
+                        logger.info(f"Agent {agent_id} already loaded, skipping")
+                        continue
+                    
+                    # Verify profile still exists
+                    profile = await self.profile_manager.get_profile(agent_data['profile_id'])
+                    if not profile:
+                        logger.warning(f"Skipping agent {agent_id}: profile {agent_data['profile_id']} not found")
+                        continue
+                    
+                    # Create agent WITHOUT using create_agent (to avoid DB dup and new ID)
+                    metadata = agent_data.get('metadata', {})
+                    
+                    # Restore agent instance directly
+                    from core.agent_manager import AgentInstance
+                    agent = AgentInstance(
+                        id=agent_id,
+                        profile_id=agent_data['profile_id'],
+                        name=agent_data['name'],
+                        status='idle',  # Reset to idle on restart
+                        task=None,
+                        current_task_description=agent_data.get('current_task'),  # Restore saved task
+                        created_at=datetime.fromisoformat(agent_data['created_at']) if agent_data.get('created_at') else datetime.now(),
+                        last_active=datetime.fromisoformat(agent_data['last_active']) if agent_data.get('last_active') else datetime.now(),
+                        metadata=metadata,
+                        browser_agent=None,  # Will be created on first task
+                        llm=None,  # Will be created on first task  
+                        browser=None,  # Will be created on first task
+                        data_folder=metadata.get('data_folder'),
+                        saved_hitl_data=metadata.get('saved_hitl_data', {})
+                    )
+                    
+                    # Recreate data folder if it doesn't exist
+                    if agent.data_folder:
+                        import os
+                        from pathlib import Path
+                        Path(agent.data_folder).mkdir(parents=True, exist_ok=True)
+                        for sub in ['images', 'text', 'downloads', 'generated']:
+                            (Path(agent.data_folder) / sub).mkdir(exist_ok=True)
+                    
+                    self.agent_manager.agents[agent_id] = agent
+                    logger.info(f"Restored agent {agent_id} ({agent.name}) with task: {agent.current_task_description or 'None'}")
+                    
+                except Exception as e:
+                    logger.error(f"Failed to restore agent {agent_data.get('id', 'unknown')}: {e}")
+                    import traceback
+                    logger.error(traceback.format_exc())
+            
+            logger.info(f"Restored {len(self.agent_manager.agents)} agents from database")
+            
+        except Exception as e:
+            logger.error(f"Error loading saved agents: {e}")
     
     async def stop(self):
         """Stop all engine components."""

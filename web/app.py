@@ -27,6 +27,9 @@ from hitl import HITLFactory, HITLRequest, HITLType
 # Global engine instance
 engine: Optional[BrowseEngine] = None
 
+# Store for scheduled/pending tasks per agent
+_pending_tasks: Dict[str, List[Dict]] = {}
+_scheduled_tasks: Dict[str, List[Dict]] = {}
 
 # Get project root (parent of web/ directory)
 PROJECT_ROOT = Path(__file__).parent.parent
@@ -98,7 +101,9 @@ async def get_status():
                     "name": a.name,
                     "profile": a.profile_id,
                     "status": a.status,
-                    "task": a.current_task_description
+                    "task": a.current_task_description,
+                    "data_folder": a.data_folder,
+                    "saved_hitl_count": len(a.saved_hitl_data)
                 }
                 for a in agents
             ]
@@ -185,6 +190,121 @@ async def delete_agent(agent_id: str):
     
     success = await engine.agent_manager.remove_agent(agent_id)
     return {"success": success}
+
+
+@app.post("/api/agents/{agent_id}/hitl/save")
+async def save_hitl_data(agent_id: str, data: Dict[str, Any]):
+    """Save HITL data to agent for future reuse."""
+    if not engine:
+        return {"error": "Engine not started"}
+    
+    try:
+        agent = await engine.agent_manager.get_agent(agent_id)
+        if not agent:
+            return {"error": "Agent not found"}
+        
+        # Add HITL data to agent's saved_hitl_data
+        question = data.get("question", "")
+        response = data.get("response", "")
+        
+        if question and response:
+            agent.saved_hitl_data[question] = response
+            # Update agent in DB with new HITL data
+            engine.agent_manager._save_agent_to_db(agent)
+            print(f"Saved HITL data for agent {agent_id}: {question[:50]}...")
+            return {"success": True, "message": "HITL data saved for future use"}
+        
+        return {"success": False, "message": "Missing question or response"}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@app.get("/api/agents/{agent_id}/hitl")
+async def get_hitl_data(agent_id: str):
+    """Get saved HITL data for an agent."""
+    if not engine:
+        return {"error": "Engine not started"}
+    
+    try:
+        agent = await engine.agent_manager.get_agent(agent_id)
+        if not agent:
+            return {"error": "Agent not found"}
+        
+        return {"saved_hitl_data": agent.saved_hitl_data}
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@app.post("/api/agents/{agent_id}/task/save")
+async def save_task(agent_id: str, data: Dict[str, Any]):
+    """Save a task without running it."""
+    if not engine:
+        return {"error": "Engine not started"}
+    
+    if agent_id not in _pending_tasks:
+        _pending_tasks[agent_id] = []
+    
+    task_data = {
+        "task": data.get("task"),
+        "max_steps": data.get("max_steps", 100),
+        "saved_at": datetime.now().isoformat(),
+        "status": "pending"
+    }
+    
+    _pending_tasks[agent_id].append(task_data)
+    
+    return {
+        "success": True,
+        "message": "Task saved successfully",
+        "task": task_data
+    }
+
+
+@app.post("/api/agents/{agent_id}/schedule")
+async def schedule_task(agent_id: str, data: Dict[str, Any]):
+    """Schedule a task for future execution."""
+    if not engine:
+        return {"error": "Engine not started"}
+    
+    schedule_config = data.get("schedule", {})
+    
+    task_data = {
+        "task": data.get("task"),
+        "max_steps": data.get("max_steps", 100),
+        "schedule": {
+            "type": schedule_config.get("type", "once"),
+            "run_at": schedule_config.get("run_at"),
+            "interval_minutes": schedule_config.get("interval_minutes", 60),
+            "enabled": schedule_config.get("enabled", True)
+        },
+        "created_at": datetime.now().isoformat(),
+        "status": "scheduled"
+    }
+    
+    if agent_id not in _scheduled_tasks:
+        _scheduled_tasks[agent_id] = []
+    
+    _scheduled_tasks[agent_id].append(task_data)
+    
+    # Log to console for visibility
+    print(f"[SCHEDULER] Task scheduled for agent {agent_id}:")
+    print(f"  Task: {task_data['task'][:60]}...")
+    print(f"  Schedule: {task_data['schedule']}")
+    
+    return {
+        "success": True,
+        "message": "Task scheduled successfully",
+        "task": task_data
+    }
+
+
+@app.get("/api/agents/{agent_id}/tasks")
+async def get_agent_tasks(agent_id: str):
+    """Get pending and scheduled tasks for an agent."""
+    return {
+        "pending": _pending_tasks.get(agent_id, []),
+        "scheduled": _scheduled_tasks.get(agent_id, [])
+    }
 
 
 @app.get("/api/tasks")
@@ -956,7 +1076,7 @@ HTML_TEMPLATE = '''
                                     </tr>
                                 </thead>
                                 <tbody id="agents-tbody">
-                                    <tr><td colspan="6" class="empty-state">No agents yet. Create one to get started!</td></tr>
+                                    <tr><td colspan="7" class="empty-state">No agents yet. Create one to get started!</td></tr>
                                 </tbody>
                             </table>
                         </div>
@@ -1066,9 +1186,9 @@ HTML_TEMPLATE = '''
     
     <!-- Run Task Modal -->
     <div class="modal-overlay" id="run-task-modal">
-        <div class="modal">
+        <div class="modal" style="max-width: 700px;">
             <div class="modal-header">
-                <h3>🚀 Run Task</h3>
+                <h3>🚀 Setup & Run Task</h3>
             </div>
             <div class="modal-body">
                 <div class="form-group">
@@ -1077,16 +1197,88 @@ HTML_TEMPLATE = '''
                 </div>
                 <div class="form-group">
                     <label>Task Description</label>
-                    <textarea id="task-description" placeholder="e.g., Go to google.com and search for Python tutorials"></textarea>
+                    <textarea id="task-description" rows="4" placeholder="e.g., Go to google.com and search for Python tutorials"></textarea>
+                    <small style="color: var(--text-muted); display: block; margin-top: 4px;">Define the task here first, then run it when ready</small>
                 </div>
                 <div class="form-group">
                     <label>Max Steps</label>
                     <input type="number" id="task-max-steps" value="100" min="10" max="500">
                 </div>
+                
+                <!-- Scheduler Section -->
+                <div class="form-group" style="margin-top: 20px; padding-top: 20px; border-top: 1px solid var(--border-color);">
+                    <label style="display: flex; align-items: center; gap: 8px;">
+                        <input type="checkbox" id="enable-scheduler" onchange="toggleScheduler()">
+                        <span>Enable Scheduler (Optional)</span>
+                    </label>
+                    <small style="color: var(--text-muted); display: block; margin-top: 4px;">Schedule this and future tasks to run automatically</small>
+                </div>
+                
+                <div id="scheduler-config" style="display: none;">
+                    <div class="form-group">
+                        <label>Schedule Type</label>
+                        <select id="schedule-type">
+                            <option value="once">Run Once (at specific time)</option>
+                            <option value="interval">Recurring Interval</option>
+                            <option value="daily">Daily</option>
+                            <option value="weekly">Weekly</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>Run At (for "once" or first run)</label>
+                        <input type="datetime-local" id="schedule-time">
+                    </div>
+                    <div class="form-group" id="interval-config" style="display: none;">
+                        <label>Interval (minutes)</label>
+                        <input type="number" id="schedule-interval" value="60" min="5" max="10080">
+                    </div>
+                    <div class="form-group">
+                        <label style="display: flex; align-items: center; gap: 8px;">
+                            <input type="checkbox" id="schedule-enabled" checked>
+                            <span>Schedule Active</span>
+                        </label>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer" style="justify-content: space-between;">
+                <div>
+                    <button class="btn btn-secondary" onclick="hideModal(\'run-task-modal\')">Cancel</button>
+                </div>
+                <div style="display: flex; gap: 10px;">
+                    <button class="btn btn-primary" onclick="saveTask()" style="background: var(--accent-purple);">
+                        💾 Save Task
+                    </button>
+                    <button class="btn btn-primary" onclick="runTask()">
+                        ▶️ Run Now
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+    
+    <!-- Edit Task Modal -->
+    <div class="modal-overlay" id="edit-task-modal">
+        <div class="modal">
+            <div class="modal-header">
+                <h3>✏️ Edit Task</h3>
+            </div>
+            <div class="modal-body">
+                <div class="form-group">
+                    <label>Agent ID</label>
+                    <input type="text" id="edit-task-agent-id" readonly>
+                </div>
+                <div class="form-group">
+                    <label>Task Description</label>
+                    <textarea id="edit-task-description" rows="4" placeholder="Enter task description..."></textarea>
+                </div>
+                <div class="form-group">
+                    <label>Max Steps</label>
+                    <input type="number" id="edit-task-max-steps" value="100" min="10" max="500">
+                </div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-secondary" onclick="hideModal(\'run-task-modal\')">Cancel</button>
-                <button class="btn btn-primary" onclick="runTask()">Run Task</button>
+                <button class="btn btn-secondary" onclick="hideModal(\'edit-task-modal\')">Cancel</button>
+                <button class="btn btn-primary" onclick="saveTaskEdit()">💾 Save Task</button>
             </div>
         </div>
     </div>
@@ -1248,7 +1440,7 @@ HTML_TEMPLATE = '''
             const tbody = document.getElementById(\'agents-tbody\');
             
             if (agents.length === 0) {
-                tbody.innerHTML = \'<tr><td colspan="6" class="empty-state">No agents yet. Create one to get started!</td></tr>\';
+                tbody.innerHTML = \'<tr><td colspan="7" class="empty-state">No agents yet. Create one to get started!</td></tr>\';
                 return;
             }
             
@@ -1258,10 +1450,15 @@ HTML_TEMPLATE = '''
                     <td>${a.name}</td>
                     <td>${a.profile}</td>
                     <td><span class="status-badge status-${a.status}">${a.status}</span></td>
-                    <td>${a.task || \'-\'}</td>
                     <td>
-                        <button class="btn btn-primary" onclick="showRunTaskModal(\'${a.id}\')" style="padding: 6px 12px; font-size: 12px;">Run</button>
-                        <button class="btn btn-danger" onclick="deleteAgent(\'${a.id}\')" style="padding: 6px 12px; font-size: 12px; margin-left: 8px;">Delete</button>
+                        <div style="max-width: 250px; overflow: hidden; text-overflow: ellipsis;">${a.task || \'-\'}</div>
+                        ${a.data_folder ? `<small style="color: var(--text-muted);">📁 ${a.data_folder.split(\'/\').pop() || a.data_folder.split(\'\\\\\').pop()}</small>` : \'\'}
+                    </td>
+                    <td>
+                        <button class="btn btn-secondary" onclick="showEditTaskModal(\'${a.id}\', \'${(a.task || \'\').replace(/\\\'/g, "\\\\\'")}\')" style="padding: 6px 12px; font-size: 12px;">✏️ Edit</button>
+                        <button class="btn btn-primary" onclick="runAgentTask(\'${a.id}\', \'${(a.task || \'\').replace(/\\\'/g, "\\\\\'")}\')" style="padding: 6px 12px; font-size: 12px; margin-left: 4px;">▶️ Run</button>
+                        <button class="btn btn-success" onclick="showRunTaskModal(\'${a.id}\')" style="padding: 6px 12px; font-size: 12px; margin-left: 4px;" title="Setup new task">🆕 New</button>
+                        <button class="btn btn-danger" onclick="deleteAgent(\'${a.id}\')" style="padding: 6px 12px; font-size: 12px; margin-left: 4px;">🗑️</button>
                     </td>
                 </tr>
             `).join(\'\');
@@ -1315,6 +1512,147 @@ HTML_TEMPLATE = '''
             document.getElementById(\'run-task-modal\').classList.add(\'active\');
         }
         
+        function showEditTaskModal(agentId, currentTask) {
+            document.getElementById(\'edit-task-agent-id\').value = agentId;
+            document.getElementById(\'edit-task-description\').value = currentTask || \'\';
+            document.getElementById(\'edit-task-modal\').classList.add(\'active\');
+        }
+        
+        async function saveTaskEdit() {
+            const agentId = document.getElementById(\'edit-task-agent-id\').value;
+            const task = document.getElementById(\'edit-task-description\').value;
+            const maxSteps = parseInt(document.getElementById(\'edit-task-max-steps\').value);
+            
+            if (!task.trim()) {
+                alert(\'Please enter a task description\');
+                return;
+            }
+            
+            try {
+                const response = await fetch(`/api/agents/${agentId}/task/save`, {
+                    method: \'POST\',
+                    headers: { \'Content-Type\': \'application/json\' },
+                    body: JSON.stringify({ task, max_steps: maxSteps })
+                });
+                
+                const data = await response.json();
+                
+                if (data.error) {
+                    log(`Failed to save task: ${data.error}`, \'error\');
+                    alert(\'Failed: \' + data.error);
+                } else {
+                    log(`Task updated for agent ${agentId}`, \'success\');
+                    hideModal(\'edit-task-modal\');
+                    refreshData();
+                }
+            } catch (err) {
+                log(`Save error: ${err.message}`, \'error\');
+                alert(\'Error: \' + err.message);
+            }
+        }
+        
+        // Scheduler functions
+        function toggleScheduler() {
+            const enabled = document.getElementById(\'enable-scheduler\').checked;
+            const configDiv = document.getElementById(\'scheduler-config\');
+            configDiv.style.display = enabled ? \'block\' : \'none\';
+            
+            // Set default time to now + 1 hour
+            if (enabled && !document.getElementById(\'schedule-time\').value) {
+                const now = new Date();
+                now.setHours(now.getHours() + 1);
+                now.setMinutes(0);
+                const isoString = now.toISOString().slice(0, 16);
+                document.getElementById(\'schedule-time\').value = isoString;
+            }
+        }
+        
+        // Show/hide interval config based on schedule type
+        document.getElementById(\'schedule-type\')?.addEventListener(\'change\', function() {
+            const intervalConfig = document.getElementById(\'interval-config\');
+            intervalConfig.style.display = this.value === \'interval\' ? \'block\' : \'none\';
+        });
+        
+        async function saveTask() {
+            const agentId = document.getElementById(\'task-agent-id\').value;
+            const task = document.getElementById(\'task-description\').value;
+            const maxSteps = parseInt(document.getElementById(\'task-max-steps\').value);
+            
+            if (!task.trim()) {
+                alert(\'Please enter a task description\');
+                return;
+            }
+            
+            // Check if scheduler is enabled
+            const schedulerEnabled = document.getElementById(\'enable-scheduler\').checked;
+            
+            if (schedulerEnabled) {
+                const scheduleType = document.getElementById(\'schedule-type\').value;
+                const scheduleTime = document.getElementById(\'schedule-time\').value;
+                const scheduleInterval = parseInt(document.getElementById(\'schedule-interval\').value);
+                const isActive = document.getElementById(\'schedule-enabled\').checked;
+                
+                if (scheduleType === \'once\' && !scheduleTime) {
+                    alert(\'Please select a run time for the scheduled task\');
+                    return;
+                }
+                
+                // Save scheduled task
+                try {
+                    const response = await fetch(`/api/agents/${agentId}/schedule`, {
+                        method: \'POST\',
+                        headers: { \'Content-Type\': \'application/json\' },
+                        body: JSON.stringify({
+                            task,
+                            max_steps: maxSteps,
+                            schedule: {
+                                type: scheduleType,
+                                run_at: scheduleTime,
+                                interval_minutes: scheduleInterval,
+                                enabled: isActive
+                            }
+                        })
+                    });
+                    
+                    const data = await response.json();
+                    
+                    if (data.error) {
+                        log(`Failed to schedule task: ${data.error}`, \'error\');
+                        alert(\'Failed: \' + data.error);
+                    } else {
+                        log(`Task scheduled for agent ${agentId}`, \'success\');
+                        hideModal(\'run-task-modal\');
+                        alert(\'Task saved and scheduled!\');
+                    }
+                } catch (err) {
+                    log(`Schedule error: ${err.message}`, \'error\');
+                    alert(\'Error: \' + err.message);
+                }
+            } else {
+                // Just save as pending task (no schedule)
+                try {
+                    const response = await fetch(`/api/agents/${agentId}/task/save`, {
+                        method: \'POST\',
+                        headers: { \'Content-Type\': \'application/json\' },
+                        body: JSON.stringify({ task, max_steps: maxSteps })
+                    });
+                    
+                    const data = await response.json();
+                    
+                    if (data.error) {
+                        log(`Failed to save task: ${data.error}`, \'error\');
+                    } else {
+                        log(`Task saved for agent ${agentId}`, \'success\');
+                        hideModal(\'run-task-modal\');
+                        alert(\'Task saved! Click "Run Now" to execute when ready.\');
+                    }
+                } catch (err) {
+                    log(`Save error: ${err.message}`, \'error\');
+                    alert(\'Error: \' + err.message);
+                }
+            }
+        }
+        
         function hideModal(id) {
             document.getElementById(id).classList.remove(\'active\');
         }
@@ -1354,24 +1692,19 @@ HTML_TEMPLATE = '''
             }
         }
         
-        async function runTask() {
-            const agentId = document.getElementById(\'task-agent-id\').value;
-            const task = document.getElementById(\'task-description\').value;
-            const maxSteps = parseInt(document.getElementById(\'task-max-steps\').value);
-            
-            if (!task.trim()) {
-                alert(\'Please enter a task description\');
+        async function runAgentTask(agentId, task) {
+            if (!task || !task.trim()) {
+                alert(\'No task set for this agent. Please edit the task first.\');
                 return;
             }
             
-            hideModal(\'run-task-modal\');
             log(`Running task on ${agentId}: ${task.substring(0, 50)}...`, \'info\');
             
             try {
                 const response = await fetch(`/api/agents/${agentId}/task`, {
                     method: \'POST\',
                     headers: { \'Content-Type\': \'application/json\' },
-                    body: JSON.stringify({ task, max_steps: maxSteps })
+                    body: JSON.stringify({ task, max_steps: 100 })
                 });
                 
                 const data = await response.json();
@@ -1388,6 +1721,20 @@ HTML_TEMPLATE = '''
                 log(`Task error: ${err.message}`, \'error\');
                 alert(\'Error: \' + err.message);
             }
+        }
+        
+        async function runTask() {
+            const agentId = document.getElementById(\'task-agent-id\').value;
+            const task = document.getElementById(\'task-description\').value;
+            const maxSteps = parseInt(document.getElementById(\'task-max-steps\').value);
+            
+            if (!task.trim()) {
+                alert(\'Please enter a task description\');
+                return;
+            }
+            
+            hideModal(\'run-task-modal\');
+            await runAgentTask(agentId, task);
         }
         
         async function deleteAgent(agentId) {
